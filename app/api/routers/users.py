@@ -12,7 +12,9 @@ from app.api.dependencies import require_roles
 
 from app.schemas.users import (
     UserListResponse,
-    UserRoleUpdateRequest
+    UserRoleUpdateRequest,
+    UserStatusUpdateRequest
+
 )
 
 logger = logging.getLogger("app.users")
@@ -166,3 +168,111 @@ def update_user_role(
     )
 
     return target_user
+
+
+
+
+
+# --------------------------------------------------
+# 3. ACTIVATE OR DEACTIVATE USER
+# --------------------------------------------------
+
+@router.patch(
+    "/{user_id}/status",
+    response_model=UserListResponse
+)
+def update_user_status(
+    user_id: int,
+    status_data: UserStatusUpdateRequest,
+    current_user: User = Depends(
+        require_roles("admin")
+    ),
+    db: Session = Depends(get_db)
+):
+    """
+    Allow an administrator to activate or deactivate
+    a user within their own organization.
+    """
+
+    organization_id = current_user.organization_id
+
+    # 1. Prevent administrators from deactivating themselves.
+    if user_id == current_user.id and not status_data.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "SELF_DEACTIVATION_NOT_ALLOWED",
+                "message": (
+                    "Administrators cannot deactivate "
+                    "their own account."
+                )
+            }
+        )
+
+    # 2. Find the target user inside the same organization.
+    target_user = db.scalar(
+        select(User).where(
+            User.id == user_id,
+            User.organization_id == organization_id
+        )
+    )
+
+    if target_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": "USER_NOT_FOUND",
+                "message": "User was not found in your organization."
+            }
+        )
+
+    new_status = status_data.is_active
+
+    # 3. Prevent deactivation of the last active administrator.
+    if (
+        target_user.role == "admin"
+        and target_user.is_active
+        and not new_status
+    ):
+
+        active_admin_count = db.scalar(
+            select(func.count(User.id)).where(
+                User.organization_id == organization_id,
+                User.role == "admin",
+                User.is_active.is_(True)
+            )
+        )
+
+        if active_admin_count <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "LAST_ACTIVE_ADMIN",
+                    "message": (
+                        "The last active administrator "
+                        "cannot be deactivated."
+                    )
+                }
+            )
+
+    # 4. Update account status.
+    old_status = target_user.is_active
+
+    target_user.is_active = new_status
+
+    db.commit()
+    db.refresh(target_user)
+
+    # 5. Log the status change.
+    logger.info(
+        "User status updated: admin_id=%s target_user_id=%s "
+        "organization_id=%s old_status=%s new_status=%s",
+        current_user.id,
+        target_user.id,
+        organization_id,
+        old_status,
+        new_status
+    )
+
+    return target_user
+

@@ -31,3 +31,12 @@ class UserRoleUpdateRequest(BaseModel):
     """
 
     role: Literal["admin", "analyst", "viewer"]
+
+
+
+class UserStatusUpdateRequest(BaseModel):
+    """
+    Request to activate or deactivate a user account.
+    """
+
+    is_active: bool

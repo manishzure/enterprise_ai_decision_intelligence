@@ -272,3 +272,166 @@ def test_invalid_user_role(
 
     assert response.status_code == 422
 
+
+
+
+
+# 11. Admin can deactivate a user.
+def test_admin_can_deactivate_user(
+    monkeypatch,
+    organization_id
+):
+
+    with SessionLocal() as db:
+
+        target_user = db.execute(
+            select(User).where(
+                User.organization_id == organization_id,
+                User.role != "admin",
+                User.is_active.is_(True)
+            ).order_by(User.id).limit(1)
+        ).scalar_one()
+
+        target_user_id = target_user.id
+        original_status = target_user.is_active
+
+    authenticate_as(
+        monkeypatch,
+        "admin",
+        organization_id
+    )
+
+    try:
+
+        response = client.patch(
+            f"/api/v1/users/{target_user_id}/status",
+            json={"is_active": False}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["is_active"] is False
+
+    finally:
+
+        # Restore the original database status.
+        with SessionLocal() as db:
+
+            target_user = db.get(User, target_user_id)
+
+            if target_user is not None:
+                target_user.is_active = original_status
+                db.commit()
+
+
+# 12. Analyst cannot change user status.
+def test_analyst_cannot_update_user_status(
+    monkeypatch,
+    organization_id
+):
+
+    authenticate_as(
+        monkeypatch,
+        "analyst",
+        organization_id
+    )
+
+    response = client.patch(
+        "/api/v1/users/1/status",
+        json={"is_active": False}
+    )
+
+    assert response.status_code == 403
+
+
+# 13. Viewer cannot change user status.
+def test_viewer_cannot_update_user_status(
+    monkeypatch,
+    organization_id
+):
+
+    authenticate_as(
+        monkeypatch,
+        "viewer",
+        organization_id
+    )
+
+    response = client.patch(
+        "/api/v1/users/1/status",
+        json={"is_active": False}
+    )
+
+    assert response.status_code == 403
+
+
+# 14. Admin cannot deactivate a user from another organization.
+def test_admin_cannot_deactivate_external_user(
+    monkeypatch,
+    organization_id
+):
+
+    authenticate_as(
+        monkeypatch,
+        "admin",
+        organization_id,
+        user_id=888888
+    )
+
+    response = client.patch(
+        "/api/v1/users/999999/status",
+        json={"is_active": False}
+    )
+
+    assert response.status_code == 404
+
+    assert (
+        response.json()["detail"]["error"]
+        == "USER_NOT_FOUND"
+    )
+
+
+# 15. Admin cannot deactivate their own account.
+def test_admin_cannot_deactivate_own_account(
+    monkeypatch,
+    organization_id
+):
+
+    authenticate_as(
+        monkeypatch,
+        "admin",
+        organization_id,
+        user_id=1
+    )
+
+    response = client.patch(
+        "/api/v1/users/1/status",
+        json={"is_active": False}
+    )
+
+    assert response.status_code == 400
+
+    assert (
+        response.json()["detail"]["error"]
+        == "SELF_DEACTIVATION_NOT_ALLOWED"
+    )
+
+
+# 16. Invalid status value is rejected.
+def test_invalid_user_status(
+    monkeypatch,
+    organization_id
+):
+
+    authenticate_as(
+        monkeypatch,
+        "admin",
+        organization_id
+    )
+
+    response = client.patch(
+        "/api/v1/users/1/status",
+        json={"is_active": "not-a-boolean"}
+    )
+
+    assert response.status_code == 422
+
+
