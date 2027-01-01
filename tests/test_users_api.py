@@ -34,8 +34,26 @@ def authenticate_as(
     monkeypatch,
     role,
     organization_id,
-    user_id=999999
+    user_id=None
 ):
+
+    # Audit logs require a real user ID because of the
+    # foreign key constraint on audit_logs.user_id.
+    if user_id is None and role == "admin":
+
+        with SessionLocal() as db:
+
+            existing_user = db.execute(
+                select(User).where(
+                    User.organization_id == organization_id
+                ).order_by(User.id).limit(1)
+            ).scalar_one()
+
+            user_id = existing_user.id
+
+    elif user_id is None:
+
+        user_id = 999999
 
     mock_user = SimpleNamespace(
         id=user_id,
@@ -48,6 +66,8 @@ def authenticate_as(
         get_current_user,
         lambda: mock_user
     )
+
+    return user_id
 
 
 # 1. Admin can list organization users.
@@ -128,22 +148,23 @@ def test_admin_can_update_user_role(
     organization_id
 ):
 
+    admin_id = authenticate_as(
+        monkeypatch,
+        "admin",
+        organization_id
+    )
+
     with SessionLocal() as db:
 
         target_user = db.execute(
             select(User).where(
-                User.organization_id == organization_id
+                User.organization_id == organization_id,
+                User.id != admin_id
             ).order_by(User.id).limit(1)
         ).scalar_one()
 
         target_user_id = target_user.id
         original_role = target_user.role
-
-    authenticate_as(
-        monkeypatch,
-        "admin",
-        organization_id
-    )
 
     try:
 
@@ -157,7 +178,7 @@ def test_admin_can_update_user_role(
 
     finally:
 
-        # Restore original database role after testing.
+        # Restore the original database role.
         with SessionLocal() as db:
 
             target_user = db.get(User, target_user_id)
@@ -282,11 +303,18 @@ def test_admin_can_deactivate_user(
     organization_id
 ):
 
+    admin_id = authenticate_as(
+        monkeypatch,
+        "admin",
+        organization_id
+    )
+
     with SessionLocal() as db:
 
         target_user = db.execute(
             select(User).where(
                 User.organization_id == organization_id,
+                User.id != admin_id,
                 User.role != "admin",
                 User.is_active.is_(True)
             ).order_by(User.id).limit(1)
@@ -294,12 +322,6 @@ def test_admin_can_deactivate_user(
 
         target_user_id = target_user.id
         original_status = target_user.is_active
-
-    authenticate_as(
-        monkeypatch,
-        "admin",
-        organization_id
-    )
 
     try:
 

@@ -1,7 +1,7 @@
 
 import logging
 
-from fastapi import APIRouter, Depends,HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
@@ -10,15 +10,15 @@ from app.database.models.user import User
 
 from app.api.dependencies import require_roles
 
+from app.services.audit_service import create_audit_log
+
 from app.schemas.users import (
     UserListResponse,
     UserRoleUpdateRequest,
     UserStatusUpdateRequest
-
 )
 
 logger = logging.getLogger("app.users")
-
 
 router = APIRouter(
     prefix="/api/v1/users",
@@ -35,9 +35,7 @@ router = APIRouter(
     response_model=list[UserListResponse]
 )
 def list_organization_users(
-    current_user: User = Depends(
-        require_roles("admin")
-    ),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db)
 ):
     """
@@ -49,9 +47,7 @@ def list_organization_users(
 
     statement = (
         select(User)
-        .where(
-            User.organization_id == organization_id
-        )
+        .where(User.organization_id == organization_id)
         .order_by(User.id)
     )
 
@@ -67,10 +63,8 @@ def list_organization_users(
     return users
 
 
-
-
 # --------------------------------------------------
-# 2. UPDATE USER ROLE
+# 2. UPDATE USER ROLE + AUDIT LOG
 # --------------------------------------------------
 
 @router.patch(
@@ -80,9 +74,7 @@ def list_organization_users(
 def update_user_role(
     user_id: int,
     role_data: UserRoleUpdateRequest,
-    current_user: User = Depends(
-        require_roles("admin")
-    ),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db)
 ):
     """
@@ -120,10 +112,11 @@ def update_user_role(
         )
 
     new_role = role_data.role
+    old_role = target_user.role
 
     # 3. Prevent accidental demotion of the last active admin.
     if (
-        target_user.role == "admin"
+        old_role == "admin"
         and new_role != "admin"
         and target_user.is_active
     ):
@@ -148,33 +141,44 @@ def update_user_role(
                 }
             )
 
-    # 4. Update the user's role.
-    old_role = target_user.role
+    # 4. Only update and audit if the role actually changes.
+    if old_role != new_role:
 
-    target_user.role = new_role
+        target_user.role = new_role
 
-    db.commit()
-    db.refresh(target_user)
+        # 5. Create audit record in the same transaction.
+        create_audit_log(
+            db=db,
+            organization_id=organization_id,
+            user_id=current_user.id,
+            action="USER_ROLE_UPDATED",
+            resource_type="USER",
+            resource_id=target_user.id,
+            details={
+                "old_role": old_role,
+                "new_role": new_role
+            }
+        )
 
-    # 5. Log role change without exposing sensitive information.
-    logger.info(
-        "User role updated: admin_id=%s target_user_id=%s "
-        "organization_id=%s old_role=%s new_role=%s",
-        current_user.id,
-        target_user.id,
-        organization_id,
-        old_role,
-        new_role
-    )
+        # User update and audit record commit together.
+        db.commit()
+        db.refresh(target_user)
+
+        logger.info(
+            "User role updated: admin_id=%s target_user_id=%s "
+            "organization_id=%s old_role=%s new_role=%s",
+            current_user.id,
+            target_user.id,
+            organization_id,
+            old_role,
+            new_role
+        )
 
     return target_user
 
 
-
-
-
 # --------------------------------------------------
-# 3. ACTIVATE OR DEACTIVATE USER
+# 3. ACTIVATE OR DEACTIVATE USER + AUDIT LOG
 # --------------------------------------------------
 
 @router.patch(
@@ -184,9 +188,7 @@ def update_user_role(
 def update_user_status(
     user_id: int,
     status_data: UserStatusUpdateRequest,
-    current_user: User = Depends(
-        require_roles("admin")
-    ),
+    current_user: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db)
 ):
     """
@@ -209,7 +211,7 @@ def update_user_status(
             }
         )
 
-    # 2. Find the target user inside the same organization.
+    # 2. Find target user inside the same organization.
     target_user = db.scalar(
         select(User).where(
             User.id == user_id,
@@ -227,11 +229,12 @@ def update_user_status(
         )
 
     new_status = status_data.is_active
+    old_status = target_user.is_active
 
     # 3. Prevent deactivation of the last active administrator.
     if (
         target_user.role == "admin"
-        and target_user.is_active
+        and old_status
         and not new_status
     ):
 
@@ -255,24 +258,44 @@ def update_user_status(
                 }
             )
 
-    # 4. Update account status.
-    old_status = target_user.is_active
+    # 4. Only update and audit if status actually changes.
+    if old_status != new_status:
 
-    target_user.is_active = new_status
+        target_user.is_active = new_status
 
-    db.commit()
-    db.refresh(target_user)
+        # 5. Determine the audit action.
+        audit_action = (
+            "USER_ACTIVATED"
+            if new_status
+            else "USER_DEACTIVATED"
+        )
 
-    # 5. Log the status change.
-    logger.info(
-        "User status updated: admin_id=%s target_user_id=%s "
-        "organization_id=%s old_status=%s new_status=%s",
-        current_user.id,
-        target_user.id,
-        organization_id,
-        old_status,
-        new_status
-    )
+        # 6. Create audit record in the same transaction.
+        create_audit_log(
+            db=db,
+            organization_id=organization_id,
+            user_id=current_user.id,
+            action=audit_action,
+            resource_type="USER",
+            resource_id=target_user.id,
+            details={
+                "old_is_active": old_status,
+                "new_is_active": new_status
+            }
+        )
+
+        # User update and audit record commit together.
+        db.commit()
+        db.refresh(target_user)
+
+        logger.info(
+            "User status updated: admin_id=%s target_user_id=%s "
+            "organization_id=%s old_status=%s new_status=%s",
+            current_user.id,
+            target_user.id,
+            organization_id,
+            old_status,
+            new_status
+        )
 
     return target_user
-

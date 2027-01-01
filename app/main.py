@@ -20,6 +20,7 @@ from app.core.logging_config import setup_logging
 from app.api.routers.auth import router as auth_router
 
 from app.api.routers.users import router as users_router
+from app.api.routers.audit import router as audit_router
 
 
 # Initialize logging
@@ -46,6 +47,7 @@ app.include_router(analytics_router)
 app.include_router(auth_router)
 
 app.include_router(users_router)
+app.include_router(audit_router)
 
 
 # --------------------------------------------------

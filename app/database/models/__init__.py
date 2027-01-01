@@ -9,3 +9,4 @@ from app.database.models.rejection_reason import RejectionReason
 from app.database.models.claim_rejection_reason import ClaimRejectionReason
 from app.database.models.policy_change import PolicyChange
 from app.database.models.user import User
+from app.database.models.audit_log import AuditLog

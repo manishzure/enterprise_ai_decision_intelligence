@@ -12,6 +12,7 @@ from app.database.models.user import User
 from app.api.dependencies import get_current_user
 
 from app.core.config import settings
+from app.services.audit_service import create_audit_log
 
 from app.schemas.auth import (
     UserRegistrationRequest,
@@ -108,6 +109,24 @@ def register_user(
 
         # 7. Save user in PostgreSQL.
         db.add(new_user)
+        db.flush()
+
+        # Create audit record for successful registration.
+        create_audit_log(
+            db=db,
+            organization_id=new_user.organization_id,
+            user_id=new_user.id,
+            action="USER_REGISTERED",
+            resource_type="USER",
+            resource_id=new_user.id,
+            details={
+                "full_name": new_user.full_name,
+                "email": new_user.email,
+                "role": new_user.role
+            }
+        )
+
+        # Commit user and audit record together.
         db.commit()
         db.refresh(new_user)
 
@@ -152,23 +171,64 @@ def login_user(
     db: Session = Depends(get_db)
 ):
     """
-    Authenticate a user and generate a JWT access token.
+    Authenticate a user, audit login attempts,
+    and generate a JWT access token.
     """
 
     # 1. Normalize email.
     normalized_email = str(login_data.email).strip().lower()
 
-    # 2. Find user within the specified organization.
+    # 2. Retrieve organization.
+    organization = db.get(
+        Organization,
+        login_data.organization_id
+    )
+
+    # 3. Find user within the specified organization.
     user = db.query(User).filter(
         User.organization_id == login_data.organization_id,
         User.email == normalized_email
     ).first()
 
-    # 3. Reject invalid credentials.
+    # Helper function to record failed login attempts.
+    def record_failed_login(reason: str):
+
+        # We cannot create an audit record for a nonexistent
+        # organization because audit_logs has an organization FK.
+        if organization is None:
+            logger.warning(
+                "Failed login attempt for unknown organization_id=%s",
+                login_data.organization_id
+            )
+            return
+
+        create_audit_log(
+            db=db,
+            organization_id=organization.id,
+            user_id=user.id if user else None,
+            action="LOGIN_FAILED",
+            resource_type="USER",
+            resource_id=user.id if user else None,
+            details={
+                "reason": reason
+            }
+        )
+
+        # Commit failed login audit event before raising HTTPException.
+        db.commit()
+
+    # 4. Validate credentials.
     if user is None or not verify_password(
         login_data.password,
         user.hashed_password
     ):
+        record_failed_login("INVALID_CREDENTIALS")
+
+        logger.warning(
+            "Login failed: invalid credentials for organization_id=%s",
+            login_data.organization_id
+        )
+
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
@@ -178,8 +238,16 @@ def login_user(
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    # 4. Check whether the user is active.
+    # 5. Check whether the user is active.
     if not user.is_active:
+
+        record_failed_login("USER_INACTIVE")
+
+        logger.warning(
+            "Login failed: inactive user user_id=%s",
+            user.id
+        )
+
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -188,13 +256,16 @@ def login_user(
             }
         )
 
-    # 5. Check whether the organization is active.
-    organization = db.get(
-        Organization,
-        user.organization_id
-    )
-
+    # 6. Check whether the organization is active.
     if organization is None or not organization.is_active:
+
+        record_failed_login("ORGANIZATION_INACTIVE")
+
+        logger.warning(
+            "Login failed: inactive organization organization_id=%s",
+            login_data.organization_id
+        )
+
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -203,28 +274,44 @@ def login_user(
             }
         )
 
-    # 6. Generate JWT access token.
+    # 7. Generate JWT access token.
     access_token = create_access_token(
         user_id=user.id,
         organization_id=user.organization_id,
         role=user.role
     )
 
-    # 7. Log successful login without logging credentials or token.
+    # 8. Create successful login audit record.
+    create_audit_log(
+        db=db,
+        organization_id=user.organization_id,
+        user_id=user.id,
+        action="LOGIN_SUCCESS",
+        resource_type="USER",
+        resource_id=user.id,
+        details={
+            "role": user.role
+        }
+    )
+
+    # Save successful login audit event.
+    db.commit()
+    db.refresh(user)
+
+    # 9. Log successful login without credentials or token.
     logger.info(
         "User login successful: user_id=%s organization_id=%s",
         user.id,
         user.organization_id
     )
 
-    # 8. Return access token and safe user information.
+    # 10. Return access token and safe user information.
     return {
         "access_token": access_token,
         "token_type": "bearer",
         "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         "user": user
     }
-
 
 
 
